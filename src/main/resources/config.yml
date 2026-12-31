@@ -1,0 +1,6 @@
+season-days: 14
+cooldown-seconds: 8
+unlock:
+  mob-kills: 50
+  player-kills: 3
+destroy-blocks: false
