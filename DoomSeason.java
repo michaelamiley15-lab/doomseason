@@ -46,8 +46,9 @@ public class DoomSeason extends JavaPlugin implements Listener {
     }
 
     private NamespacedKey crystalKey, powerKey, pieceKey;
-    private static final Material[] PIECES = { Material.NETHERITE_HELMET, Material.NETHERITE_CHESTPLATE,
-            Material.NETHERITE_LEGGINGS, Material.NETHERITE_BOOTS };
+    private static final Material[] PIECES = { Material.LEATHER_HELMET, Material.LEATHER_CHESTPLATE,
+            Material.LEATHER_LEGGINGS, Material.LEATHER_BOOTS };
+    private static final int DOOM_COLOR = 0x2B0A3D;
     private static final String[] PIECE_NAMES = { "Tyrant Crown", "Tyrant Plate", "Tyrant Greaves", "Tyrant Boots" };
     private final Map<UUID, Long> cooldowns = new HashMap<>();
     private final Set<UUID> flying = new HashSet<>();
@@ -96,6 +97,8 @@ public class DoomSeason extends JavaPlugin implements Listener {
         meta.displayName(Component.text(name, NamedTextColor.LIGHT_PURPLE));
         meta.getPersistentDataContainer().set(key, PersistentDataType.INTEGER, value);
         meta.setEnchantmentGlintOverride(true);
+        if (meta instanceof org.bukkit.inventory.meta.LeatherArmorMeta leather)
+            leather.setColor(Color.fromRGB(DOOM_COLOR));
         i.setItemMeta(meta);
         return i;
     }
@@ -138,8 +141,8 @@ public class DoomSeason extends JavaPlugin implements Listener {
             }
             ItemStack piece = item(types[n], doom ? PIECE_NAMES[n] : GEAR[h.ordinal()] + parts[n], powerKey, 1);
             ItemMeta meta = piece.getItemMeta();
-            meta.addEnchant(org.bukkit.enchantments.Enchantment.PROTECTION, doom ? 4 : 1, true);
-            if (meta instanceof org.bukkit.inventory.meta.LeatherArmorMeta leather)
+            if (!doom) meta.addEnchant(org.bukkit.enchantments.Enchantment.PROTECTION, 1, true);
+            if (!doom && meta instanceof org.bukkit.inventory.meta.LeatherArmorMeta leather)
                 leather.setColor(Color.fromRGB(GEAR_COLORS[h.ordinal()]));
             meta.setUnbreakable(true);
             piece.setItemMeta(meta);
@@ -231,6 +234,7 @@ public class DoomSeason extends JavaPlugin implements Listener {
     /** Monsters sometimes drop a Tyrant piece. Players can trade or steal them. */
     @EventHandler
     public void onKill(EntityDeathEvent e) {
+        if (e.getEntity().getPersistentDataContainer().has(npcKey())) { npcDeath(e); return; }
         if (!(e.getEntity() instanceof Monster) || e.getEntity().getKiller() == null) return;
         if (getConfig().getString("doom") != null) return;
         if (Math.random() >= getConfig().getDouble("piece-drop-chance", 0.03)) return;
@@ -249,6 +253,59 @@ public class DoomSeason extends JavaPlugin implements Listener {
         e.getLoot().add(item(PIECES[n], PIECE_NAMES[n], pieceKey, n));
     }
 
+    private NamespacedKey npcKey() {
+        return new NamespacedKey(this, "hero_npc");
+    }
+
+    private void spawnNpc(Location at) {
+        int n = new Random().nextInt(GEAR.length);
+        String crystal = List.of("speed", "strength", "sky").get(new Random().nextInt(3));
+        at.getWorld().spawn(at, Husk.class, npc -> {
+            npc.setAdult();
+            npc.customName(Component.text(GEAR[n] + " (NPC hero)", NamedTextColor.GOLD));
+            npc.setCustomNameVisible(true);
+            npc.setRemoveWhenFarAway(false);
+            npc.setCanPickupItems(false);
+            npc.getPersistentDataContainer().set(npcKey(), PersistentDataType.STRING, crystal);
+            var gear = npc.getEquipment();
+            gear.setHelmet(dyed(Material.LEATHER_HELMET, n));
+            gear.setChestplate(dyed(Material.LEATHER_CHESTPLATE, n));
+            gear.setLeggings(dyed(Material.LEATHER_LEGGINGS, n));
+            gear.setBoots(dyed(Material.LEATHER_BOOTS, n));
+            for (EquipmentSlot slot : new EquipmentSlot[] { EquipmentSlot.HEAD, EquipmentSlot.CHEST,
+                    EquipmentSlot.LEGS, EquipmentSlot.FEET })
+                gear.setDropChance(slot, 0f);
+        });
+    }
+
+    private ItemStack dyed(Material m, int n) {
+        ItemStack i = new ItemStack(m);
+        var meta = (org.bukkit.inventory.meta.LeatherArmorMeta) i.getItemMeta();
+        meta.setColor(Color.fromRGB(GEAR_COLORS[n]));
+        i.setItemMeta(meta);
+        return i;
+    }
+
+    /** Beating an NPC hero works like beating a player: you take its crystal. */
+    private void npcDeath(EntityDeathEvent e) {
+        e.getDrops().clear();
+        Player killer = e.getEntity().getKiller();
+        if (killer == null) return;
+        String crystal = e.getEntity().getPersistentDataContainer().get(npcKey(), PersistentDataType.STRING);
+        String path = "players." + killer.getUniqueId() + ".crystals";
+        List<String> mine = new ArrayList<>(getConfig().getStringList(path));
+        if (!mine.contains(crystal)) {
+            mine.add(crystal);
+            getConfig().set(path, mine);
+            saveConfig();
+            killer.sendMessage(Component.text("You took the " + crystal + " crystal!", NamedTextColor.AQUA));
+        }
+        if (getConfig().getString("doom") == null && Math.random() < 0.15) {
+            int n = new Random().nextInt(PIECES.length);
+            e.getDrops().add(item(PIECES[n], PIECE_NAMES[n], pieceKey, n));
+        }
+    }
+
     private List<String> missingPieces(Player p) {
         List<String> missing = new ArrayList<>(Arrays.asList(PIECE_NAMES));
         for (ItemStack i : p.getInventory().getContents())
@@ -256,6 +313,17 @@ public class DoomSeason extends JavaPlugin implements Listener {
                 missing.remove(PIECE_NAMES[i.getItemMeta().getPersistentDataContainer()
                         .get(pieceKey, PersistentDataType.INTEGER)]);
         return missing;
+    }
+
+    /** Full Tyrant Armor: Doom takes only a tiny part of every hit (about 10x tougher than netherite). */
+    @EventHandler(ignoreCancelled = true)
+    public void onDoomDamage(EntityDamageEvent e) {
+        if (!(e.getEntity() instanceof Player p) || !isDoom(p)) return;
+        if (e.getCause() == EntityDamageEvent.DamageCause.VOID
+                || e.getCause() == EntityDamageEvent.DamageCause.KILL) return;
+        for (ItemStack piece : p.getInventory().getArmorContents())
+            if (!has(piece, powerKey)) return;
+        e.setDamage(e.getDamage() * getConfig().getDouble("doom-damage-taken", 0.03));
     }
 
     // ---------- powers ----------
@@ -448,6 +516,15 @@ public class DoomSeason extends JavaPlugin implements Listener {
                     saveConfig();
                     p.sendMessage(Component.text("You chose the " + arg + " crystal!", NamedTextColor.AQUA));
                 }
+            }
+            case "npc" -> {
+                if (!(s instanceof Player p)) return true;
+                int count = 1;
+                try { if (args.length > 0) count = Integer.parseInt(args[0]); }
+                catch (NumberFormatException ex) { p.sendMessage("Use /npc 3"); return true; }
+                count = Math.max(1, Math.min(count, 10));
+                for (int i = 0; i < count; i++)
+                    spawnNpc(p.getLocation().add(Math.random() * 10 - 5, 0, Math.random() * 10 - 5));
             }
             case "doomsday" -> {
                 if (!(s instanceof Player p) || !isDoom(p)) s.sendMessage("Only Doom can do this.");
